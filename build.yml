@@ -1,0 +1,318 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.5
+      - name: Create project and build
+        run: |
+          cat > settings.gradle <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "TwitchChat"
+          include ':app'
+          EOF_FILE
+          cat > build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=false
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'pl.twitchchat'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "pl.twitchchat"
+                  minSdk 21
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+
+          dependencies {
+              implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Twitch Chat"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/pl/twitchchat
+          cat > app/src/main/java/pl/twitchchat/MainActivity.kt <<'EOF_FILE'
+          package pl.twitchchat
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.text.InputType
+          import android.text.SpannableStringBuilder
+          import android.text.Spanned
+          import android.text.style.ForegroundColorSpan
+          import android.text.style.StyleSpan
+          import android.view.View
+          import android.view.inputmethod.EditorInfo
+          import android.webkit.WebView
+          import android.widget.*
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.Response
+          import okhttp3.WebSocket
+          import okhttp3.WebSocketListener
+          import java.util.concurrent.TimeUnit
+
+          class MainActivity : Activity() {
+
+              private val client = OkHttpClient.Builder().pingInterval(60, TimeUnit.SECONDS).build()
+              private var ws: WebSocket? = null
+              private var channel = ""
+
+              private lateinit var web: WebView
+              private lateinit var list: ListView
+              private lateinit var adapter: ArrayAdapter<CharSequence>
+              private lateinit var channelInput: EditText
+              private lateinit var msgInput: EditText
+              private lateinit var status: TextView
+
+              private val prefs by lazy { getSharedPreferences("twitch", Context.MODE_PRIVATE) }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val d = resources.displayMetrics.density
+                  fun dp(v: Int) = (v * d).toInt()
+
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#18181b")) }
+
+                  // gorny pasek: kanal + polacz + ustawienia
+                  val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(4), dp(8), dp(4)) }
+                  channelInput = EditText(this).apply {
+                      hint = "kanał twitch"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+                      setSingleLine(); setText(prefs.getString("channel", ""))
+                      imeOptions = EditorInfo.IME_ACTION_GO
+                      setOnEditorActionListener { _, _, _ -> connect(); true }
+                  }
+                  val go = Button(this).apply { text = "Połącz"; setOnClickListener { connect() } }
+                  val cfg = Button(this).apply { text = "⚙"; setOnClickListener { settings() } }
+                  top.addView(channelInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  val pv = Button(this).apply { text = "▶"; setOnClickListener { togglePreview() } }
+                  top.addView(go); top.addView(pv); top.addView(cfg)
+                  root.addView(top)
+
+                  // podglad streama
+                  web = WebView(this)
+                  web.settings.javaScriptEnabled = true
+                  web.settings.domStorageEnabled = true
+                  web.settings.mediaPlaybackRequiresUserGesture = false
+                  web.setBackgroundColor(Color.BLACK)
+                  web.visibility = View.GONE
+                  root.addView(web, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(220)))
+
+                  status = TextView(this).apply { setTextColor(Color.LTGRAY); textSize = 12f; setPadding(dp(8), dp(2), dp(8), dp(2)); text = "Wpisz kanał i kliknij Połącz" }
+                  root.addView(status)
+
+                  // czat
+                  adapter = object : ArrayAdapter<CharSequence>(this, android.R.layout.simple_list_item_1) {
+                      override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View {
+                          val v = super.getView(position, convertView, parent) as TextView
+                          v.setTextColor(Color.WHITE); v.textSize = 14f
+                          v.setPadding(dp(8), dp(2), dp(8), dp(2)); v.minHeight = 0; v.minimumHeight = 0
+                          return v
+                      }
+                  }
+                  list = ListView(this).apply {
+                      this.adapter = this@MainActivity.adapter
+                      divider = null; transcriptMode = ListView.TRANSCRIPT_MODE_ALWAYS_SCROLL; isStackFromBottom = true
+                  }
+                  root.addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  // dolny pasek: pisanie (tylko gdy jest token)
+                  val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(4), dp(8), dp(4)) }
+                  msgInput = EditText(this).apply {
+                      hint = "napisz wiadomość"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+                      setSingleLine(); inputType = InputType.TYPE_CLASS_TEXT
+                      imeOptions = EditorInfo.IME_ACTION_SEND
+                      setOnEditorActionListener { _, _, _ -> send(); true }
+                  }
+                  val sendBtn = Button(this).apply { text = "Wyślij"; setOnClickListener { send() } }
+                  bottom.addView(msgInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  bottom.addView(sendBtn)
+                  root.addView(bottom)
+
+                  setContentView(root)
+                  if (channelInput.text.isNotBlank()) connect()
+              }
+
+              private fun settings() {
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 20, 40, 0) }
+                  val nick = EditText(this).apply { hint = "twoja nazwa na Twitchu"; setText(prefs.getString("nick", "")) }
+                  val token = EditText(this).apply { hint = "token OAuth (do pisania)"; setText(prefs.getString("token", "")) }
+                  box.addView(nick); box.addView(token)
+                  AlertDialog.Builder(this).setTitle("Pisanie na czacie (opcjonalne)").setView(box)
+                      .setPositiveButton("Zapisz") { _, _ ->
+                          prefs.edit().putString("nick", nick.text.toString().trim().lowercase())
+                              .putString("token", token.text.toString().trim()).apply()
+                          connect()
+                      }.setNegativeButton("Anuluj", null).show()
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              private fun connect() {
+                  val ch = channelInput.text.toString().trim().lowercase().filter { it.isLetterOrDigit() || it == '_' }
+                  if (ch.isEmpty()) return
+                  channel = ch
+                  prefs.edit().putString("channel", ch).apply()
+                  ws?.close(1000, null)
+                  adapter.clear()
+                  status.text = "Łączenie z #$ch…"
+
+                  loadPreview()
+
+                  val nick = prefs.getString("nick", "") ?: ""
+                  var token = prefs.getString("token", "") ?: ""
+                  val canWrite = nick.isNotEmpty() && token.isNotEmpty()
+                  if (canWrite && !token.startsWith("oauth:")) token = "oauth:$token"
+                  val user = if (canWrite) nick else "justinfan" + (10000..99999).random()
+                  val pass = if (canWrite) token else "SCHMOOCHIES"
+
+                  ws = client.newWebSocket(Request.Builder().url("wss://irc-ws.chat.twitch.tv:443").build(), object : WebSocketListener() {
+                      override fun onOpen(webSocket: WebSocket, response: Response) {
+                          webSocket.send("CAP REQ :twitch.tv/tags")
+                          webSocket.send("PASS $pass")
+                          webSocket.send("NICK $user")
+                          webSocket.send("JOIN #$ch")
+                          runOnUiThread { status.text = "Połączono z #$ch" + if (canWrite) " (jako $nick)" else " (tylko odczyt)" }
+                      }
+                      override fun onMessage(webSocket: WebSocket, text: String) {
+                          for (line in text.split("\r\n")) if (line.isNotEmpty()) handle(webSocket, line)
+                      }
+                      override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                          runOnUiThread { status.text = "Błąd połączenia: ${t.message}" }
+                      }
+                  })
+              }
+
+              private fun togglePreview() {
+                  if (web.visibility == View.VISIBLE) {
+                      web.loadUrl("about:blank"); web.visibility = View.GONE
+                  } else {
+                      web.visibility = View.VISIBLE; loadPreview()
+                  }
+              }
+
+              private fun loadPreview() {
+                  if (web.visibility != View.VISIBLE || channel.isEmpty()) return
+                  val html = "<html><body style='margin:0;background:#000'><iframe " +
+                      "src='https://player.twitch.tv/?channel=$channel&parent=localhost&muted=true' " +
+                      "allowfullscreen style='position:absolute;width:100%;height:100%;border:0'></iframe></body></html>"
+                  web.loadDataWithBaseURL("https://localhost", html, "text/html", "utf-8", null)
+              }
+
+              private fun handle(webSocket: WebSocket, line: String) {
+                  if (line.startsWith("PING")) { webSocket.send("PONG :tmi.twitch.tv"); return }
+                  val idx = line.indexOf(" PRIVMSG ")
+                  if (idx < 0) return
+                  val head = line.substring(0, idx)
+                  val msgStart = line.indexOf(" :", idx)
+                  if (msgStart < 0) return
+                  val msg = line.substring(msgStart + 2)
+
+                  val tags = HashMap<String, String>()
+                  if (head.startsWith("@")) {
+                      head.substring(1, head.indexOf(' ').coerceAtLeast(1)).split(';').forEach {
+                          val p = it.split('=', limit = 2); if (p.size == 2) tags[p[0]] = p[1]
+                      }
+                  }
+                  val prefixNick = head.substringAfter(" :", "").substringBefore('!')
+                  val name = tags["display-name"].takeUnless { it.isNullOrEmpty() } ?: prefixNick
+                  val color = try { Color.parseColor(tags["color"].takeUnless { it.isNullOrEmpty() } ?: "#9147ff") } catch (e: Exception) { Color.parseColor("#9147ff") }
+                  runOnUiThread { addLine(name, msg, color) }
+              }
+
+              private fun addLine(name: String, msg: String, color: Int) {
+                  val sb = SpannableStringBuilder("$name: $msg")
+                  sb.setSpan(ForegroundColorSpan(color), 0, name.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  sb.setSpan(StyleSpan(Typeface.BOLD), 0, name.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  adapter.add(sb)
+                  if (adapter.count > 300) adapter.remove(adapter.getItem(0))
+              }
+
+              private fun send() {
+                  val text = msgInput.text.toString().trim()
+                  if (text.isEmpty() || channel.isEmpty()) return
+                  val nick = prefs.getString("nick", "") ?: ""
+                  if (nick.isEmpty() || (prefs.getString("token", "") ?: "").isEmpty()) {
+                      Toast.makeText(this, "Najpierw ustaw nick i token (⚙)", Toast.LENGTH_SHORT).show(); return
+                  }
+                  ws?.send("PRIVMSG #$channel :$text")
+                  addLine(nick, text, Color.parseColor("#00c8af"))
+                  msgInput.setText("")
+              }
+
+              override fun onDestroy() { ws?.close(1000, null); web.destroy(); super.onDestroy() }
+          }
+          EOF_FILE
+          gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TwitchChat-apk
+          path: app/build/outputs/apk/debug/*.apk
